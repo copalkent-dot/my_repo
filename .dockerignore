@@ -1,0 +1,12 @@
+.git
+.gitignore
+.venv
+__pycache__/
+*.pyc
+*.log
+.env
+.bot.lock
+.freebuff
+# Windows-only LibreOffice unpacked for local runs; the image installs its own.
+_engine/
+start_bot.bat

@@ -71,6 +71,41 @@ missing dependencies and starts polling.
 `python bot.py` also works from a plain shell: if the interpreter you call does not
 have the dependencies, the script re-launches itself with `.venv\Scripts\python.exe`.
 
+## Deploying on a server
+
+A plain cloud image does not ship LibreOffice, so the bot starts but answers
+"The PDF engine (LibreOffice) is not installed on the server". Install it on the
+host, or use the included `Dockerfile`, which installs it for you.
+
+### Docker (works on Render, Railway, Fly.io, Koyeb, a VPS, ...)
+
+```bash
+docker build -t doc2pdf-bot .
+docker run -d --restart unless-stopped --name doc2pdf \
+  -e BOT_TOKEN=123456:ABC... doc2pdf-bot
+```
+
+On a hosting platform, pick **Docker** as the environment and add `BOT_TOKEN`
+(plus any other setting from the table below) as an environment variable in its
+dashboard — `.env` is deliberately not in the image or the repo. Deploy it as a
+**worker / background service**, not a web service: the bot long-polls Telegram
+and never listens on a port.
+
+`_engine/` is a Windows build and is excluded from the image; the container uses
+the LibreOffice installed from apt, which `converter.py` finds on `PATH`.
+
+### Plain Linux VM
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libreoffice-writer libreoffice-calc libreoffice-impress \
+  fonts-liberation fonts-dejavu-core
+```
+
+Then run `python bot.py` under `tmux`/`screen` or a systemd unit. The startup log
+should read `PDF engine: /usr/bin/soffice`; if LibreOffice lives elsewhere, point
+`SOFFICE_PATH` at the binary.
+
 ## Configuration
 
 | Variable | Default | Meaning |
