@@ -126,8 +126,12 @@ should read `PDF engine: /usr/bin/soffice`; if LibreOffice lives elsewhere, poin
    chat's pending group. Each new file restarts a short timer.
 2. When the timer expires (or the group hits `MAX_FILES_PER_BATCH`), the group is
    downloaded to one temp dir; files arriving afterwards start a new group.
-3. `converter.py` runs `soffice --headless --convert-to pdf` with a throwaway
-   user profile per job (so parallel conversions can't collide), then returns the PDF.
+3. `converter.py` converts all files of the group with a single
+   `soffice --headless --convert-to pdf` invocation (one LibreOffice process
+   for the whole group, which is much faster than one process per file). User
+   profiles are pooled and reused, so warm conversions are quick. If one
+   file is bad and makes the whole batch fail, the bot falls back to
+   converting the files individually, so the rest still arrive.
 4. Successful PDFs go out as a ZIP (or one PDF alone), failures are listed in the
    caption, and the temp directory is deleted.
 5. Conversions run in worker threads behind a semaphore, so the bot stays

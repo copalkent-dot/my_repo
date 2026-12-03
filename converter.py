@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -103,26 +104,62 @@ def convert_to_pdf(source: Path, output_dir: Path, timeout: int = 240) -> Path:
     LibreOffice instance occasionally fails to load its first file.
     """
     try:
-        return _convert_once(source, output_dir, timeout)
+        return _convert_many([source], output_dir, timeout)[0]
     except ConversionError as exc:
         if "timed out" in str(exc):
             raise
         time.sleep(1.5)
-        return _convert_once(source, output_dir, timeout)
+        return _convert_many([source], output_dir, timeout)[0]
 
 
-def _convert_once(source: Path, output_dir: Path, timeout: int) -> Path:
+def convert_to_pdfs(sources: list[Path], output_dir: Path, timeout: int = 240) -> list[Path]:
+    """Convert ``sources`` to PDF inside ``output_dir`` and return the PDF paths.
+
+    All files are converted by a single LibreOffice invocation, which is much
+    faster than one process per file. Blocking, so call it from a worker
+    thread. The returned paths are in the same order as ``sources``.
+
+    Retries once, like :func:`convert_to_pdf`.
+    """
+    try:
+        return _convert_many(sources, output_dir, timeout)
+    except ConversionError as exc:
+        if "timed out" in str(exc):
+            raise
+        time.sleep(1.5)
+        return _convert_many(sources, output_dir, timeout)
+
+
+# LibreOffice profiles are expensive to create, so keep a small pool and
+# reuse the warm ones: sequential conversions share one profile, while
+# concurrent conversions each get their own.
+_profile_pool: list[Path] = []
+_profile_lock = threading.Lock()
+
+
+def _acquire_profile_dir() -> Path:
+    with _profile_lock:
+        if _profile_pool:
+            return _profile_pool.pop()
+        return Path(tempfile.mkdtemp(prefix="lo-profile-"))
+
+
+def _release_profile_dir(profile_dir: Path) -> None:
+    with _profile_lock:
+        _profile_pool.append(profile_dir)
+
+
+def _run_lo_command(sources: list[Path], output_dir: Path, timeout: int):
+    """Run one headless LibreOffice command that converts ``sources``."""
+    output_dir.mkdir(parents=True, exist_ok=True)
     soffice = find_soffice()
     if not soffice:
         raise ConversionError(
             "The PDF engine (LibreOffice) is not installed on the server, "
             "so conversion is unavailable right now."
         )
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    # A throwaway profile per conversion: concurrent conversions would
-    # otherwise fight over the same LibreOffice lock/profile files.
-    profile_dir = Path(tempfile.mkdtemp(prefix="lo-profile-"))
+    # A pooled profile: warm for later runs, isolated for concurrent ones.
+    profile_dir = _acquire_profile_dir()
     command = [
         soffice,
         "--headless",
@@ -136,8 +173,7 @@ def _convert_once(source: Path, output_dir: Path, timeout: int) -> Path:
         "pdf",
         "--outdir",
         str(output_dir),
-        str(source),
-    ]
+    ] + [str(source) for source in sources]
 
     try:
         result = subprocess.run(
@@ -155,23 +191,33 @@ def _convert_once(source: Path, output_dir: Path, timeout: int) -> Path:
     except OSError as exc:
         raise ConversionError(f"Could not start the PDF engine: {exc}") from exc
     finally:
-        shutil.rmtree(profile_dir, ignore_errors=True)
+        _release_profile_dir(profile_dir)
+    return result
 
-    expected = output_dir / f"{source.stem}.pdf"
-    if expected.is_file() and expected.stat().st_size > 0:
-        return expected
 
-    produced = sorted(output_dir.glob("*.pdf"))
-    if produced and produced[0].stat().st_size > 0:
-        return produced[0]
+def _outputs_for(sources: list[Path], output_dir: Path, result) -> list[Path]:
+    """Check that LibreOffice produced one PDF per source, in order."""
+    outputs: list[Path] = []
+    for source in sources:
+        expected = output_dir / f"{source.stem}.pdf"
+        if expected.is_file() and expected.stat().st_size > 0:
+            outputs.append(expected)
+    if len(outputs) != len(sources):
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        reason = detail[-1] if detail else f"exit code {result.returncode}"
+        raise ConversionError(
+            "The document could not be converted. It may be corrupted, "
+            "password-protected, or in a format LibreOffice cannot read. "
+            f"Details: {reason[:300]}"
+        )
+    return outputs
 
-    detail = (result.stderr or result.stdout or "").strip().splitlines()
-    reason = detail[-1] if detail else f"exit code {result.returncode}"
-    raise ConversionError(
-        "The document could not be converted. It may be corrupted, "
-        "password-protected, or in a format LibreOffice cannot read.\n"
-        f"Details: {reason[:300]}"
-    )
+
+def _convert_many(sources: list[Path], output_dir: Path, timeout: int) -> list[Path]:
+    if not sources:
+        return []
+    result = _run_lo_command(sources, output_dir, timeout)
+    return _outputs_for(sources, output_dir, result)
 
 
 if __name__ == "__main__":  # manual smoke test: python converter.py file.docx

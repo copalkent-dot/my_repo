@@ -73,7 +73,7 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-from converter import SUPPORTED_EXTENSIONS, ConversionError, convert_to_pdf, find_soffice
+from converter import SUPPORTED_EXTENSIONS, ConversionError, convert_to_pdf, convert_to_pdfs, find_soffice
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
@@ -337,26 +337,41 @@ async def _process_batch(batch: _Batch) -> None:
         )
         await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
 
-        async def _convert(item: _PendingItem, source: Path):
-            started = time.perf_counter()
-            async with _conversion_slots:
-                pdf_path = await asyncio.to_thread(convert_to_pdf, source, work_dir, CONVERT_TIMEOUT)
-            return pdf_path, time.perf_counter() - started
+        # All files of the batch go through a single LibreOffice invocation,
+        # which is much faster than one process per file.
+        source_paths = [source for _item, source in sources]
 
-        outcomes = await asyncio.gather(
-            *(_convert(item, source) for item, source in sources), return_exceptions=True
-        )
-        for (item, _source), outcome in zip(sources, outcomes):
-            if isinstance(outcome, ConversionError):
-                failures.append((item.name, str(outcome)))
-            elif isinstance(outcome, BaseException):
-                logger.error("Conversion crashed for %s", item.name, exc_info=outcome)
-                failures.append((item.name, "conversion failed"))
-            else:
-                pdf_path, elapsed = outcome
-                # Strip the "01-" de-duplication prefix used on disk.
-                display_name = Path(_safe_filename(item.name, "document")).stem
-                converted.append((pdf_path, elapsed, display_name))
+        async def _convert_batch():
+            async with _conversion_slots:
+                return await asyncio.to_thread(convert_to_pdfs, source_paths, work_dir, CONVERT_TIMEOUT)
+
+        started_convert = time.perf_counter()
+        pdf_list: list[Path | None] = [None] * len(sources)
+        try:
+            batch_results = await _convert_batch()
+            for index, pdf_path in enumerate(batch_results):
+                pdf_list[index] = pdf_path
+        except Exception:
+            # One bad file can make LibreOffice fail the whole batch; fall
+            # back to converting the files individually so the rest still
+            # arrive.
+            for index, (item, source) in enumerate(sources):
+                try:
+                    pdf_list[index] = await asyncio.to_thread(
+                        convert_to_pdf, source, work_dir, CONVERT_TIMEOUT
+                    )
+                except ConversionError as convert_exc:
+                    failures.append((item.name, str(convert_exc)))
+                except BaseException as convert_exc:
+                    logger.error("Conversion crashed for %s", item.name, exc_info=convert_exc)
+                    failures.append((item.name, "conversion failed"))
+        batch_elapsed = time.perf_counter() - started_convert
+        for (item, _source), pdf_path in zip(sources, pdf_list):
+            if pdf_path is None:
+                continue
+            # Strip the "01-" de-duplication prefix used on disk.
+            display_name = Path(_safe_filename(item.name, "document")).stem
+            converted.append((pdf_path, batch_elapsed, display_name))
 
         if not converted:
             await _replace_status(
