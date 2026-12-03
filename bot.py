@@ -583,7 +583,9 @@ def main() -> None:
     app.add_error_handler(on_error)
 
     logger.info("Bot is running. Press Ctrl+C to stop.")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES, drop_pending_updates=True, bootstrap_retries=5
+    )
 
 
 if __name__ == "__main__":
